@@ -34,12 +34,15 @@ test('named recent builds migrate legacy codes, preserve exact compressed conten
   assert.equal(recentBuilds(storage).length, 2)
   const original = encodePob('<PathOfBuilding><Build level="94"/></PathOfBuilding>')
   cacheBuild(original, storage, 'Chieftain · Lv 94 · Righteous Fire')
-  assert.deepEqual(recentBuilds(storage)[0], { code: original, label: 'Chieftain · Lv 94 · Righteous Fire' })
+  assert.equal(recentBuilds(storage)[0].code, original)
+  assert.equal(recentBuilds(storage)[0].label, 'Chieftain · Lv 94 · Righteous Fire')
+  assert.ok(recentBuilds(storage)[0].updatedAt > 0)
+  assert.ok(recentBuilds(storage)[0].id)
   for (let i = 0; i < 6; i++) cacheBuild(`new-${i}`, storage, `Build ${i}`)
   cacheBuild('new-3', storage)
   assert.deepEqual(recentBuilds(storage).map((entry) => entry.label), ['Build 3', 'Build 5', 'Build 4', 'Build 2', 'Build 1'])
   assert.equal(recentBuilds(storage).length, 5)
-  assert.ok(JSON.parse(storage.getItem(BUILD_CACHE_KEY)).every((entry) => Object.keys(entry).sort().join(',') === 'code,label'))
+  assert.ok(JSON.parse(storage.getItem(BUILD_CACHE_KEY)).every((entry) => Object.keys(entry).sort().join(',') === 'code,id,label,updatedAt'))
 })
 
 test('recent build labels use character or class, level and selected main skill', () => {
@@ -104,7 +107,7 @@ test('recent URL builds replace old compressed snapshots by URL and keep only fr
   cacheBuild('old-code', storage, 'Old', 'https://pobb.in/refreshCase')
   cacheBuild('other-code', storage, 'Other')
   cacheBuild('fresh-code', storage, 'Fresh', 'https://pobb.in/refreshCase')
-  assert.deepEqual(recentBuilds(storage), [{ code: 'fresh-code', label: 'Fresh', sourceUrl: 'https://pobb.in/refreshCase' }, { code: 'other-code', label: 'Other' }])
+  assert.deepEqual(recentBuilds(storage).map(({ id, updatedAt, ...entry }) => entry), [{ code: 'fresh-code', label: 'Fresh', sourceUrl: 'https://pobb.in/refreshCase' }, { code: 'other-code', label: 'Other' }])
 })
 
 test('pobb.in build proxy fetches raw and canonical HTML and returns partial/failure warnings', async (t) => {

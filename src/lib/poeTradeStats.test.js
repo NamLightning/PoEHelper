@@ -46,13 +46,9 @@ test('matches each Foulborn variant tag to its own row despite partial tradeInfo
     },
   ]
   const originalFetch = globalThis.fetch
-  globalThis.fetch = async (url) => ({
-    ok: true,
-    status: 200,
-    json: async () => String(url).includes('/trade/stats')
+  globalThis.fetch = async (url) => new Response(JSON.stringify(String(url).includes('/trade/stats')
       ? { result: [{ id: 'explicit', entries: statEntries }] }
-      : { rows: foulbornRows },
-  })
+      : { rows: foulbornRows }), { headers: { 'Content-Type': 'application/json' } })
 
   try {
     const item = {
