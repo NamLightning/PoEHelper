@@ -4,5 +4,7 @@ dist
 *.local
 config.local.json
 config.local.json.*.tmp
+build.latest.local.json
+build.latest.local.json.*.tmp
 data/
 .DS_Store

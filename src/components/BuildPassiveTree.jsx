@@ -1,8 +1,11 @@
+import { cachedFetch, cachedImage } from '../utils/dbCache.js'
 import { groupedNodes, focusPan } from '../lib/buildTreeInteractions.js'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { X, Maximize2, ExternalLink, RotateCcw } from 'lucide-react'
 import { treeGeometry, nearestTreeNode, nodeRadius, isLargeNode, passiveTreeUrl } from '../lib/buildTreeCanvas.js'
 import { traceTreeEdge } from '../../shared/passiveGeometry.js'
+
+const treeFetch = (url, options) => cachedFetch(url, options, { store: 'build' })
 
 function NodeIcon({ node, allowed }) {
   const [failed, setFailed] = useState(false)
@@ -38,7 +41,7 @@ export default function BuildPassiveTree({ tree, character }) {
   useEffect(() => {
     const controller = new AbortController()
     setData(null); setError('')
-    fetch('/api/build/tree-nodes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+    treeFetch('/api/build/tree-nodes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
       body: JSON.stringify({ ids: tree.nodes || [], version: tree.version, masteries: tree.masteries || {}, clusterJewels: tree.clusterJewels || [], jewelData: tree.jewelData || {}, layout: true }) })
       .then(async response => { const result = await response.json(); if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`); return result })
       .then(result => { if (!controller.signal.aborted) setData(result) })
@@ -48,12 +51,20 @@ export default function BuildPassiveTree({ tree, character }) {
 
   useEffect(() => {
     const controller = new AbortController()
+    const urls = []
     setNodeIcons({})
-    if (geometry?.icons.length) fetch('/api/build/tree-icons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nodes: geometry.icons.map(({ id, name, iconKey }) => ({ id, name, iconKey })) }), signal: controller.signal })
+    if (geometry?.icons.length) treeFetch('/api/build/tree-icons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ nodes: geometry.icons.map(({ id, name, iconKey }) => ({ id, name, iconKey })) }), signal: controller.signal })
       .then(async response => { if (!response.ok) throw new Error('Icons unavailable'); return response.json() })
-      .then(result => { if (!controller.signal.aborted) setNodeIcons(result.icons || {}) })
+      .then(async result => {
+        const icons = Object.fromEntries(await Promise.all(Object.entries(result.icons || {}).map(async ([id, url]) => {
+          try { const local = await cachedImage(url); urls.push(local); return [id, local] }
+          catch { return [id, ''] }
+        })))
+        if (!controller.signal.aborted) setNodeIcons(icons)
+        else urls.forEach(url => URL.revokeObjectURL(url))
+      })
       .catch(() => { /* Geometric markers remain available if individual icons fail. */ })
-    return () => controller.abort()
+    return () => { controller.abort(); urls.forEach(url => URL.revokeObjectURL(url)) }
   }, [geometry])
 
   useEffect(() => {

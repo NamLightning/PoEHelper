@@ -1,5 +1,7 @@
+import { cacheStorage, cachedFetch } from '../utils/dbCache.js'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
+import { warnStorageFailure } from '../lib/safeStorage.js'
 import {
   ChevronDown,
   CircleDollarSign,
@@ -24,6 +26,8 @@ import { buildPoETradePayload, buildPoETradeUrl, getPoETradeMinLinks } from '../
 import { normalizeSkillGem } from '../lib/poeNinjaGem'
 import { getBaseTypeStatMatches, getForbiddenJewelStatMatches, getImbuedStatMatches, getVariantStatMatches } from '../lib/poeTradeStats'
 import { getImbuedStatMap } from '../data/imbuedStats.js'
+
+const fetch = cachedFetch
 
 const PAGE_SIZE = 30
 const CATEGORY_CACHE_MS = 5 * 60 * 1000
@@ -567,7 +571,7 @@ function getFoulbornTooltipDetails(details, item) {
 
 function getCachedCurrencyIconMap() {
   try {
-    const stored = localStorage.getItem(CURRENCY_ICON_CACHE_KEY)
+    const stored = cacheStorage('meta').getItem(CURRENCY_ICON_CACHE_KEY)
     if (!stored) return null
     const icons = JSON.parse(stored)
     if (!icons || typeof icons !== 'object' || Array.isArray(icons)) return null
@@ -584,8 +588,8 @@ function getCachedCurrencyIconMap() {
 
 function cacheCurrencyIconMap(icons) {
   try {
-    localStorage.setItem(CURRENCY_ICON_CACHE_KEY, JSON.stringify(icons))
-  } catch {}
+    cacheStorage('meta').setItem(CURRENCY_ICON_CACHE_KEY, JSON.stringify(icons))
+  } catch (error) { warnStorageFailure(error) }
 }
 
 async function fetchCurrencyIconMap() {
@@ -1547,6 +1551,8 @@ export default function MarketView({ query, selectedLeague, onLeagueChange, onNa
   const showTierFilter = MAP_TIER_COLUMN_CATEGORY_IDS.has(category?.id)
   const showTierColumn = MAP_TIER_COLUMN_CATEGORY_IDS.has(category?.id)
   const showVolume = Boolean(category?.bulkExchange)
+  const showTradeColumn = category?.group !== 'General'
+    || ['wombgifts', 'corpses', 'viscera'].includes(category?.id)
   const showLevel = Boolean(category?.showLevel) && !isForbiddenJewelsCategory
   const showAscendancy = isForbiddenJewelsCategory
   const showInfluence = isBaseTypesCategory
@@ -2274,7 +2280,7 @@ export default function MarketView({ query, selectedLeague, onLeagueChange, onNa
                       <th className={columnClass('priceChaos', 'w-[1%] whitespace-nowrap px-5 py-2 text-center')}>{sortHeader('Value', 'priceChaos', 'center')}</th>
                       <th className={columnClass('change', 'w-[1%] whitespace-nowrap px-5 py-2 text-center')}>{sortHeader('Last 7 days', 'change', 'center')}</th>
                       {showVolume ? <th className={columnClass('volumePerHour', 'w-[1%] whitespace-nowrap px-5 py-2 text-center')}>{sortHeader('Volume / hour', 'volumePerHour', 'center')}</th> : null}
-                      <th className="w-[1%] whitespace-nowrap px-5 py-2 text-center text-[13.5px] font-semibold uppercase tracking-wide text-[#f1f5f9]">TRADE</th>
+                      {showTradeColumn ? <th className="w-[1%] whitespace-nowrap px-5 py-2 text-center text-[13.5px] font-semibold uppercase tracking-wide text-[#f1f5f9]">TRADE</th> : null}
                     </tr>
                   </thead>
                   <tbody>
@@ -2341,9 +2347,11 @@ export default function MarketView({ query, selectedLeague, onLeagueChange, onNa
                           <div className="flex w-full items-center justify-center"><VolumeCell item={item} currencyIcons={currencyIcons} /></div>
                         </td>
                       ) : null}
-                      <td className="w-[1%] whitespace-nowrap px-5 py-2 text-center">
-                        <TradeCell item={item} league={league} statusOption={saleType} variantSiblings={variantSiblingsByName.get(item.name.toLowerCase().replace(/^foulborn\s+/i, '')) || []} />
-                      </td>
+                      {showTradeColumn ? (
+                        <td className="w-[1%] whitespace-nowrap px-5 py-2 text-center">
+                          <TradeCell item={item} league={league} statusOption={saleType} variantSiblings={variantSiblingsByName.get(item.name.toLowerCase().replace(/^foulborn\s+/i, '')) || []} />
+                        </td>
+                      ) : null}
                     </tr>
                   ))}
                   </tbody>

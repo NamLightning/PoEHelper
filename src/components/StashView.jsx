@@ -1,3 +1,4 @@
+import { stashTabToken, stashLocationSelected, stashSidebarTabs, resolveStashLocation, selectStashItems } from '../lib/stashTabs.js'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
@@ -14,6 +15,8 @@ import {
 } from 'lucide-react'
 import { LineChart, Line, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { readStashCache, writeStashCache } from '../services/stashService'
+import { cachedFetch, peekCache } from '../utils/dbCache.js'
+import { flushStashCache } from '../services/stashCache.js'
 import { MARKET_CATEGORIES } from '../data/marketCategories'
 import { MARKET_CATEGORY_ICONS } from '../data/marketCategoryIcons'
 import { recordPoeCooldown, currentPoeDeadline } from '../lib/poeCooldown.js'
@@ -118,6 +121,8 @@ function getItemTabLocation(item, tabs = []) {
         : 0
   return {
     tabNumber,
+    tabId: item.tabId ?? tabMeta?.id,
+    tabIndex: item.tabIndex ?? tabMeta?.index,
     tabName,
     tabType: tabMeta?.type || item.tabType,
     tabColour: tabMeta?.colour ?? item.tabColour ?? null,
@@ -173,10 +178,12 @@ function expandItemTabLocations(items, tabs = []) {
     const locations = Array.isArray(item.tabLocations) && item.tabLocations.length
       ? item.tabLocations
       : [getItemTabLocation(item, tabs)]
-    return locations.map((location) => ({
+    return locations.map(raw => resolveStashLocation(raw, tabs)).map((location) => ({
       ...item,
       id: `${item.id || item.name}__tab-${location.tabNumber || location.tabName}`,
       tab: location.tabName,
+      tabId: location.tabId,
+      tabLocations: [location],
       tabIndex: location.tabNumber > 0 ? location.tabNumber - 1 : item.tabIndex,
       tabType: location.tabType || item.tabType,
       tabColour: location.tabColour ?? item.tabColour ?? null,
@@ -244,35 +251,11 @@ function compactSnapshots(entries) {
 }
 
 function loadSnapshots() {
-  try {
-    return compactSnapshots(JSON.parse(localStorage.getItem(SNAPSHOT_KEY) || 'null') || SNAPSHOTS)
-  } catch {
-    return compactSnapshots(SNAPSHOTS)
-  }
+  return compactSnapshots(readStashCache().snapshots || peekCache('meta', SNAPSHOT_KEY) || [])
 }
 
 function saveSnapshotsSafely(entries) {
-  const compact = compactSnapshots(entries)
-  try {
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(compact))
-    return
-  } catch (error) {
-    console.warn('Could not save all stash snapshots; reducing local snapshot history.', error)
-  }
-
-  try {
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(compact.slice(0, 1)))
-    return
-  } catch (error) {
-    console.warn('Could not save the latest stash snapshot; clearing local snapshot history.', error)
-  }
-
-  try {
-    localStorage.removeItem(SNAPSHOT_KEY)
-    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(compact.map(({ items, ...summary }) => summary).slice(0, 1)))
-  } catch (error) {
-    console.warn('Could not persist stash snapshot summary.', error)
-  }
+  writeStashCache({ ...readStashCache(), snapshots: compactSnapshots(entries) })
 }
 
 function getErrorMessage(error) {
@@ -647,9 +630,9 @@ function findTabMeta(tabs = [], tabName = '', tabIndex) {
 
 function itemHasSelectedTab(item, selectedTabKeys, tabs = []) {
   if (Array.isArray(item.tabLocations) && item.tabLocations.length) {
-    return item.tabLocations.some((location) => selectedTabKeys.has(String(location.tabName || '').trim().toLowerCase()))
+    return item.tabLocations.some((location) => stashLocationSelected(location, selectedTabKeys, tabs))
   }
-  return selectedTabKeys.has(itemTabName(item, tabs).trim().toLowerCase())
+  return stashLocationSelected(getItemTabLocation(item, tabs), selectedTabKeys, tabs)
 }
 
 function snapshotTotalForTabs(entry, selectedTabs, tabs = []) {
@@ -659,7 +642,7 @@ function snapshotTotalForTabs(entry, selectedTabs, tabs = []) {
     const unitPrice = Number(item.priceChaos ?? item.price) || 0
     if (Array.isArray(item.tabLocations) && item.tabLocations.length) {
       return total + item.tabLocations
-        .filter((location) => selectedKeys.has(String(location.tabName || '').trim().toLowerCase()))
+        .filter(location => stashLocationSelected(location, selectedKeys, tabs))
         .reduce((sum, location) => sum + (Number(location.quantity) || 0) * unitPrice, 0)
     }
     return itemHasSelectedTab(item, selectedKeys, tabs) ? total + (Number(item.totalChaos) || Number(item.quantity || 0) * unitPrice) : total
@@ -707,14 +690,14 @@ export default function StashView({
   const [visibleItemLimit, setVisibleItemLimit] = useState(100)
   const [localNotice, setLocalNotice] = useState('')
   const [iconMap, setIconMap] = useState({})
-  const [localStashTabs, setLocalStashTabs] = useState(() => readStashCache().tabs || STASH_TABS)
-  const [localStashItems, setLocalStashItems] = useState(() => readStashCache().pricedItems || STASH_ITEMS)
+  const [localStashTabs, setLocalStashTabs] = useState(() => readStashCache().tabs || [])
+  const [localStashItems, setLocalStashItems] = useState(() => readStashCache().pricedItems || [])
   const [syncing, setSyncing] = useState(false)
+  const syncRequest = useRef(null)
+  useEffect(() => () => syncRequest.current?.abort(), [accountName, league])
   const retrySeconds = usePoeCooldown()
   const [syncProgress, setSyncProgress] = useState('')
-  const [syncedTabIndices, setSyncedTabIndices] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('poe.syncedTabIndices') || '[]') } catch { return [] }
-  })
+  const [syncedTabIndices, setSyncedTabIndices] = useState(() => readStashCache().syncedTabIndices || [])
   const [tabEditorOpen, setTabEditorOpen] = useState(false)
 
   const stashItems = stashItemsProp ?? localStashItems
@@ -735,7 +718,7 @@ export default function StashView({
     const controller = new AbortController()
     const categories = ['currency', 'unique-weapons', 'skill-gems', 'maps']
     Promise.allSettled(categories.map(async (category) => {
-      const response = await fetch(
+      const response = await cachedFetch(
         `/api/market/category?league=${encodeURIComponent(league || 'Standard')}&category=${category}`,
         { signal: controller.signal },
       )
@@ -795,25 +778,8 @@ export default function StashView({
 
   useEffect(() => {
     saveSnapshotsSafely(snapshots)
-    fetch('/api/stash/snapshots', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ snapshots: compactSnapshots(snapshots) }),
-    }).catch(() => {})
   }, [snapshots])
 
-  useEffect(() => {
-    let active = true
-    fetch('/api/stash/cache')
-      .then((response) => response.ok ? response.json() : null)
-      .then((cache) => {
-        if (active && Array.isArray(cache?.snapshots) && cache.snapshots.length > 0) {
-          setSnapshots(compactSnapshots(cache.snapshots))
-        }
-      })
-      .catch(() => {})
-    return () => { active = false }
-  }, [])
 
   const snapshot = snapshots.find((entry) => entry.id === selectedSnapshot) || snapshots[0] || SNAPSHOTS[0]
   const snapshotIndex = snapshots.findIndex((entry) => entry.id === snapshot.id)
@@ -829,50 +795,7 @@ export default function StashView({
     return { current: snapshot, previous: previousSnapshot, duration, revenue, cost, net, hourly: duration > 0 ? net / (duration / 3600000) : 0 }
   }, [previousSnapshot, snapshot, snapshotChanges])
   const sourceItems = mode === 'snapshots' ? (snapshot.items || []) : stashItems
-  const displayTabs = useMemo(() => {
-    const grouped = new Map()
-    stashTabs.forEach((tab, index) => {
-      const name = String(tab.name || tab.label || `Tab ${index + 1}`).trim()
-      const key = name.toLowerCase()
-      grouped.set(key, {
-        ...tab,
-        id: name,
-        label: name,
-        name,
-        type: tab.type || tab.kind || 'NormalStash',
-        colour: tab.colour ?? tab.color ?? null,
-        kind: tab.kind || tab.type || 'NormalStash',
-        color: tab.colour ?? tab.color ?? null,
-        totalChaos: 0,
-        quantity: 0,
-      })
-    })
-    stashItems.forEach((item) => {
-      const name = itemTabName(item, stashTabs) || 'Unknown'
-      const key = name.toLowerCase()
-      const existing = grouped.get(key)
-      const totalChaos = Number(item.totalChaos) || Number(item.quantity || 0) * Number(item.price || item.priceChaos || 0)
-      if (existing) {
-        existing.totalChaos += totalChaos
-        existing.quantity += Number(item.quantity) || 0
-      } else {
-        const sourceTab = findTabMeta(stashTabs, name, item.tabIndex)
-        grouped.set(key, {
-          ...(sourceTab || {}),
-          id: name,
-          label: name,
-          name,
-          type: sourceTab?.type || item.tabType || 'NormalStash',
-          colour: sourceTab?.colour ?? item.tabColour ?? null,
-          kind: sourceTab?.kind || sourceTab?.type || item.tabType || 'NormalStash',
-          color: sourceTab?.colour ?? item.tabColour ?? null,
-          totalChaos,
-          quantity: Number(item.quantity) || 0,
-        })
-      }
-    })
-    return [...grouped.values()]
-  }, [stashItems, stashTabs])
+  const displayTabs = useMemo(() => stashSidebarTabs(stashTabs, stashItems), [stashTabs, stashItems])
   const tabById = useMemo(() => new Map(displayTabs.map((tab) => [tab.id, tab])), [displayTabs])
   const filterCategories = useMemo(() => {
     const totals = new Map()
@@ -902,16 +825,16 @@ export default function StashView({
     const globalNeedle = query.trim().toLowerCase()
     const selectedTabKeys = new Set(selectedTabs.map((tab) => String(tab).trim().toLowerCase()))
     const foundNames = foundItemNames ? new Set(foundItemNames.map((name) => String(name).trim().toLowerCase())) : null
-    const filteredItems = sourceItems
+    const filteredItems = selectStashItems(sourceItems, stashTabs, selectedTabs)
       .filter((item) => selectedTabs.length === 0 || itemHasSelectedTab(item, selectedTabKeys, stashTabs))
       .filter((item) => !foundNames || foundNames.has(String(item.name || '').trim().toLowerCase()))
       .filter((item) => !globalNeedle || item.name.toLowerCase().includes(globalNeedle))
       .filter((item) => !localNeedle || item.name.toLowerCase().includes(localNeedle))
-    const itemsForAggregation = selectedTabs.length > 0
-      ? expandItemTabLocations(filteredItems, stashTabs)
-      : filteredItems
+    const expanded = expandItemTabLocations(filteredItems, stashTabs)
+      .filter(item => selectedTabs.length === 0 || itemHasSelectedTab(item, selectedTabKeys, stashTabs))
+    const itemsForAggregation = selectedTabs.length > 0 ? expanded : filteredItems
     const aggregated = foundItemNames
-      ? aggregateItemsByNameAndTab(expandItemTabLocations(filteredItems, stashTabs), divineToChaos, stashTabs)
+      ? aggregateItemsByNameAndTab(expanded, divineToChaos, stashTabs)
       : aggregateItemsByName(itemsForAggregation, divineToChaos, stashTabs)
     return aggregated.filter((item) => {
       const quantity = Number(item.quantity) || 0
@@ -1049,13 +972,16 @@ export default function StashView({
     setNotice('')
     try {
       setSyncProgress('Syncing stash from GGG and poe.ninja...')
-      const response = await fetch(`/api/stash/sync?league=${encodeURIComponent(league || 'Standard')}`)
+      const controller = new AbortController()
+      syncRequest.current = controller
+      const response = await fetch(`/api/stash/sync?league=${encodeURIComponent(league || 'Standard')}&_t=${Date.now()}`, { cache: 'no-store', signal: controller.signal })
       const rawResponse = await response.text()
       let synced = {}
       try { synced = rawResponse ? JSON.parse(rawResponse) : {} } catch {
         throw new Error(`Backend trả về HTTP ${response.status} nhưng không phải JSON: ${rawResponse.slice(0, 300)}`)
       }
       recordPoeCooldown(response, synced)
+      if (controller.signal.aborted) return
       if (!response.ok || synced.error) {
         const detail = synced.error?.message || synced.error || synced.details || `Backend trả về HTTP ${response.status}.`
         throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail))
@@ -1067,7 +993,7 @@ export default function StashView({
           id: item.id || `${tab}__${item.name || 'Unknown'}__${index}`,
           name: item.name || 'Unknown item',
           tab,
-          tabId: tab,
+          tabId: item.tabId ?? tab,
           tabName: tab,
           tabType: item.tabType || 'NormalStash',
           tabColour: item.tabColour ?? null,
@@ -1078,7 +1004,7 @@ export default function StashView({
       })
       const importedTabs = (synced.tabs || []).map((tab, index) => ({
         ...tab,
-        id: String(tab.label || tab.name || tab.id || `Tab ${index + 1}`).trim(),
+        id: String(tab.id ?? tab.index ?? index),
         index: Number.isInteger(tab.index) ? tab.index : index,
         label: String(tab.label || tab.name || `Tab ${index + 1}`).trim(),
         name: String(tab.name || tab.label || `Tab ${index + 1}`).trim(),
@@ -1087,15 +1013,17 @@ export default function StashView({
         kind: tab.type || tab.kind || 'NormalStash',
         color: tab.colour ?? tab.color ?? null,
       }))
-      if (importedTabs.length) setStashTabs(importedTabs)
+      setStashTabs(importedTabs)
       setSelectedTabs([])
       setStashItems(imported)
-      writeStashCache({ ...readStashCache(), pricedItems: imported, tabs: importedTabs, syncedAt: Date.now() })
+      writeStashCache({ ...readStashCache(), schemaVersion: 2, pricedItems: imported, tabs: importedTabs, syncedAt: Date.now(), selectedTabs: [] })
       addSnapshot(imported, importedTabs)
+      await flushStashCache()
       setSyncedAt(Date.now())
       setNow(Date.now())
       setNotice(`Synced ${imported.length} stash items.`)
     } catch (error) {
+      if (error.name === 'AbortError') return
       console.error('Could not sync PoE stash:', error?.response || error)
       setNotice(getErrorMessage(error))
     }
@@ -1160,10 +1088,10 @@ export default function StashView({
                   <button
                     type="button"
                     key={tab.id}
-                    onClick={() => { toggleStashTab(tab.name || tab.label || tab.id); setFoundItemNames(null) }}
-                    aria-current={selectedTabs.includes(tab.name || tab.label || tab.id) ? 'page' : undefined}
+                    onClick={() => { toggleStashTab(stashTabToken(tab)); setFoundItemNames(null) }}
+                    aria-current={selectedTabs.includes(stashTabToken(tab)) ? 'page' : undefined}
                     className={`group relative flex h-8 w-full items-center gap-2 overflow-hidden border px-2 text-left transition-all duration-150 ${
-                      selectedTabs.includes(tab.name || tab.label || tab.id)
+                      selectedTabs.includes(stashTabToken(tab))
                         ? 'border-[rgba(234,150,74,0.85)] bg-[#62503f] text-[#f5d2a4]'
                         : tab.kind === 'currency'
                           ? 'border-transparent bg-[#4c5a19] text-[#e2d090] hover:border-[rgba(234,150,74,0.85)] hover:bg-[#566520]'
@@ -1171,9 +1099,9 @@ export default function StashView({
                             ? 'border-transparent bg-[#554232] text-[#e2b56c] hover:border-[rgba(234,150,74,0.85)] hover:bg-[#604b38]'
                             : 'border-transparent bg-[#4b3b30] text-[#dcb98e] hover:border-[rgba(234,150,74,0.85)] hover:bg-[#584335]'
                     }`}
-                    style={stashTabStyle(tab, selectedTabs.includes(tab.name || tab.label || tab.id))}
+                    style={stashTabStyle(tab, selectedTabs.includes(stashTabToken(tab)))}
                   >
-                    <span aria-hidden="true" className={`pointer-events-none absolute inset-0 bg-[rgba(255,225,190,0.22)] transition-opacity ${selectedTabs.includes(tab.name || tab.label || tab.id) ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`} />
+                    <span aria-hidden="true" className={`pointer-events-none absolute inset-0 bg-[rgba(255,225,190,0.22)] transition-opacity ${selectedTabs.includes(stashTabToken(tab)) ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`} />
                     <span className="relative z-10"><StashTabIcon tabType={tab.type} kind={tab.kind} /></span>
                     <span className="relative z-10 truncate">{tab.label || tab.name}</span>
                   </button>
@@ -1478,7 +1406,7 @@ export default function StashView({
                 const tabLocations = item.tabLocations || [{ tabNumber: Number(item.tabIndex) + 1, tabName: itemTabName(item, stashTabs), quantity: item.quantity }]
                 const hasMultipleTabLocations = tabLocations.length >= 2
                 const singleTabLocation = tabLocations[0]
-                const tabLabel = tabLocations.map((location) => location.tabNumber > 0 ? location.tabNumber : location.tabName).join(', ')
+                const tabLabel = tabLocations.map((location) => location.tabName).join(', ')
                 const tabCellStyle = hasMultipleTabLocations
                   ? { backgroundColor: 'transparent' }
                   : stashTabStyle({ colour: singleTabLocation?.tabColour ?? rowTab?.colour }, false)
@@ -1503,7 +1431,7 @@ export default function StashView({
                     </div>
                     <button
                       type="button"
-                      onClick={() => { setMode('tabs'); setSelectedTabs(tabLocations.map((location) => location.tabName)) }}
+                      onClick={() => { setMode('tabs'); setSelectedTabs(tabLocations.map(location => stashTabToken({ id: resolveStashLocation(location, stashTabs).tabId ?? location.tabName }))) }}
                       className="flex items-center gap-2 border-l border-[#243538] px-3 text-left text-[14.5px] text-white hover:bg-[#203034]"
                       style={tabCellStyle}
                     >
@@ -1514,10 +1442,10 @@ export default function StashView({
                       {quantityFormat.format(item.quantity)}
                     </span>
                     <span className="flex items-center border-l border-[#243538] px-3 text-[14.5px] tabular-nums text-white">
-                      {formatPrice(item.price)}
+                      {formatPrice(item.priceChaos ?? item.price ?? 0)}
                     </span>
                     <span className="flex items-center border-l border-[#243538] px-3 text-[14.5px] font-medium tabular-nums text-white">
-                      {formatTotal(item.quantity * item.price, divineToChaos)}
+                      {formatTotal(item.totalChaos ?? item.quantity * (item.priceChaos ?? item.price ?? 0), divineToChaos)}
                     </span>
                   </div>
                 )
@@ -1550,7 +1478,7 @@ export default function StashView({
             <div className="mt-4 max-h-64 space-y-1 overflow-auto">
               {stashTabs.map((tab) => <label key={tab.id} className="flex items-center gap-3 border-b border-[#393939] px-2 py-2 text-sm" style={stashTabStyle(tab)}><input type="checkbox" checked={syncedTabIndices.includes(tab.index)} onChange={() => setSyncedTabIndices((current) => current.includes(tab.index) ? current.filter((index) => index !== tab.index) : [...current, tab.index])} className="h-4 w-4 accent-[#55a9da]" /><StashTabIcon tabType={tab.type} kind={tab.kind} /><span>{tab.label || tab.name}</span><span className="ml-auto text-xs text-[#888]">{tab.type || tab.kind}</span></label>)}
             </div>
-            <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setTabEditorOpen(false)} className="px-3 py-2 text-sm text-[#aaa]">Cancel</button><button type="button" onClick={() => { localStorage.setItem('poe.syncedTabIndices', JSON.stringify(syncedTabIndices)); setTabEditorOpen(false); setNotice(`${syncedTabIndices.length} tabs selected for sync.`) }} className="bg-[#4b83a3] px-3 py-2 text-sm text-white">Save tabs</button></div>
+            <div className="mt-5 flex justify-end gap-2"><button type="button" onClick={() => setTabEditorOpen(false)} className="px-3 py-2 text-sm text-[#aaa]">Cancel</button><button type="button" onClick={() => { writeStashCache({ ...readStashCache(), syncedTabIndices }); setTabEditorOpen(false); setNotice(`${syncedTabIndices.length} tabs selected for sync.`) }} className="bg-[#4b83a3] px-3 py-2 text-sm text-white">Save tabs</button></div>
           </div>
         </div>
       ) : null}

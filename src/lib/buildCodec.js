@@ -1,4 +1,6 @@
 import { normalizeOverrides, applyOverrides } from './buildTreeInteractions.js'
+import { warnStorageFailure } from './safeStorage.js'
+import { cacheStorage } from '../utils/dbCache.js'
 import { deflate, Inflate } from 'pako'
 import { ASPECT_DATA, isSelfAura, canonicalSkillName, auraStats } from './buildAuraData.js'
 import { resolvePassiveConditions } from './buildPassiveConditions.js'
@@ -94,31 +96,49 @@ export function decodePob(input) {
 
 export function recentBuilds(storage) {
   try {
-    storage ??= globalThis.localStorage
+    storage ??= cacheStorage('build')
     const entries = JSON.parse(storage.getItem(BUILD_CACHE_KEY) || '[]')
     if (!Array.isArray(entries)) return []
     const seen = new Set()
-    return entries.flatMap((entry, index) => {
+    const timestamp = value => {
+      const number = Number(value) || Date.parse(value || '')
+      return Number.isFinite(number) && number > 0 ? number : 0
+    }
+    return entries.slice().sort((a, b) => timestamp(b?.updatedAt || b?.createdAt) - timestamp(a?.updatedAt || a?.createdAt)).flatMap((entry, index) => {
       const code = typeof entry === 'string' ? entry : entry?.code
       if (typeof code !== 'string' || !code || code.length > MAX_CODE_LENGTH || seen.has(code)) return []
       seen.add(code)
       const label = typeof entry?.label === 'string' && entry.label.trim() ? entry.label.trim().slice(0, 200) : `Build đã lưu ${index + 1}`
       const sourceUrl = typeof entry?.sourceUrl === 'string' && /^https:\/\/pobb\.in\/[\w-]{1,100}$/.test(entry.sourceUrl) ? entry.sourceUrl : ''
-      return [{ code, label, ...(sourceUrl ? { sourceUrl } : {}) }]
+      const updatedAt = timestamp(entry?.updatedAt || entry?.createdAt)
+      const character = entry?.source === 'ggg' && typeof entry?.character?.name === 'string'
+        ? Object.fromEntries(['name', 'accountName', 'league', 'class', 'level'].map(key => [key, entry.character[key]])) : null
+      return [{ code, label, ...(sourceUrl ? { sourceUrl } : {}),
+        ...(updatedAt ? { updatedAt } : {}), ...(typeof entry?.id === 'string' ? { id: entry.id } : {}),
+        ...(character ? { source: 'ggg', character } : {}),
+      }]
     }).slice(0, 5)
   } catch { return [] }
 }
 
-export function cacheBuild(code, storage, label = '', sourceUrl = '') {
+export function cacheBuild(code, storage, label = '', sourceUrl = '', metadata = {}) {
   try {
-    storage ??= globalThis.localStorage
+    storage ??= cacheStorage('build')
     if (typeof code !== 'string' || !code || code.length > MAX_CODE_LENGTH) return false
     const previous = recentBuilds(storage)
     const name = label || previous.find((entry) => entry.code === code)?.label || 'PoB build'
     sourceUrl = /^https:\/\/pobb\.in\/[\w-]{1,100}$/.test(sourceUrl) ? sourceUrl : ''
-    storage.setItem(BUILD_CACHE_KEY, JSON.stringify([{ code, label: name.slice(0, 200), ...(sourceUrl ? { sourceUrl } : {}) }, ...previous.filter((entry) => entry.code !== code && (!sourceUrl || entry.sourceUrl !== sourceUrl))].slice(0, 5)))
+    const sameBuild = entry => entry.code === code || (sourceUrl && entry.sourceUrl === sourceUrl) ||
+      (metadata.source === 'ggg' && entry.source === 'ggg' && entry.character?.name === metadata.character?.name && entry.character?.accountName === metadata.character?.accountName)
+    const old = previous.find(sameBuild)
+    const updatedAt = Math.max(Date.now(), ...previous.map(entry => (entry.updatedAt || 0) + 1))
+    const entry = { code, label: name.slice(0, 200), id: old?.id || `${updatedAt}-${Math.random().toString(36).slice(2, 10)}`, updatedAt,
+      ...(sourceUrl ? { sourceUrl } : {}),
+      ...(metadata.source === 'ggg' && metadata.character?.name ? { source: 'ggg', character: Object.fromEntries(['name', 'accountName', 'league', 'class', 'level'].map(key => [key, metadata.character[key]])) } : {}),
+    }
+    storage.setItem(BUILD_CACHE_KEY, JSON.stringify([entry, ...previous.filter(entry => !sameBuild(entry))].slice(0, 5)))
     return true
-  } catch { return false }
+  } catch (error) { warnStorageFailure(error, storage); return false }
 }
 
 export const cachedCodes = (storage) => recentBuilds(storage).map((entry) => entry.code)
