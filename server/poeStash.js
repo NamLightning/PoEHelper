@@ -125,6 +125,7 @@ function normalizeRawItems(payload, tab, index) {
     ...item,
     name: clean(item.name || item.baseType || 'Unknown item'),
     tab: tabName(tab, index),
+    tabId: String(tab?.id ?? tab?.i ?? index),
     tabIndex: index,
     tabType: tab?.type || 'NormalStash',
     tabColour: tab?.colour ?? null,
@@ -272,6 +273,7 @@ function compactStashItem(item, index, priceChaos, divineRate) {
     baseType: clean(item.baseType),
     tab: item.tab,
     tabIndex: Number(item.tabIndex) || 0,
+    tabId: item.tabId,
     tabType: item.tabType || 'NormalStash',
     tabColour: item.tabColour ?? null,
     tabLocations: Array.isArray(item.tabLocations) ? item.tabLocations : undefined,
@@ -297,6 +299,8 @@ export function aggregateStashItems(items, divineRate) {
     const quantity = Number(item.quantity || item.stackSize) || 1
     const tabNumber = Number.isFinite(Number(item.tabIndex)) ? Number(item.tabIndex) + 1 : 0
     const tabLocation = {
+      tabId: item.tabId,
+      tabIndex: item.tabIndex,
       tabNumber,
       tabName: clean(item.tab || 'Unknown'),
       tabType: item.tabType || 'NormalStash',
@@ -334,6 +338,23 @@ export function aggregateStashItems(items, divineRate) {
   return Array.from(grouped.values())
 }
 
+export async function collectStashTabs(firstPayload, fetchNext, pause = wait) {
+  if (!Array.isArray(firstPayload.tabs)) throw new Error('GGG did not return stash tab metadata; cannot sync tab names safely.')
+  const sourceTabs = firstPayload.tabs.map((tab, position) => ({ ...tab, i: Number.isInteger(tab.i) ? tab.i : position })).sort((a, b) => a.i - b.i)
+  const tabs = [], rawItems = []
+  for (const tab of sourceTabs) {
+    const index = tab.i
+    const folder = tab.type === 'Folder' || tab.isFolder === true
+    const payload = folder ? { items: [] } : index === 0 ? firstPayload : await fetchNext(index)
+    rawItems.push(...normalizeRawItems(payload, tab, index))
+    tabs.push({ id: String(tab.id ?? index), index, label: tabName(tab, index), name: tabName(tab, index),
+      type: tab.type || 'NormalStash', kind: tab.type || 'NormalStash',
+      colour: tab.colour ?? tab.metadata?.colour ?? null, color: tab.colour ?? tab.metadata?.colour ?? null, isFolder: folder })
+    if (sourceTabs.at(-1) !== tab && !folder) await pause(700)
+  }
+  return { tabs, rawItems }
+}
+
 export async function syncPoeStash(league) {
   const { accountName, rawAccountName, sessionId } = await getStashCredentials()
   const characters = await verifySession()
@@ -352,14 +373,8 @@ export async function syncPoeStash(league) {
   const firstPayload = await fetchStashTabWithAccountFallback(rawAccountName, accountName, sessionId, normalizedLeague, 0)
   const sourceTabs = Array.isArray(firstPayload.tabs) ? firstPayload.tabs : []
   console.log('[poe-stash] GGG data.tabs:', sourceTabs.map((tab) => ({ index: tab?.i, name: tab?.n, type: tab?.type, colour: tab?.colour })))
-  const tabCount = Math.min(5, Math.max(1, sourceTabs.length || 5))
-  const rawItems = normalizeRawItems(firstPayload, sourceTabs[0], 0)
-
-  for (let tabIndex = 1; tabIndex < tabCount; tabIndex += 1) {
-    await wait(400)
-    const payload = await fetchStashTabWithAccountFallback(rawAccountName, accountName, sessionId, normalizedLeague, tabIndex)
-    rawItems.push(...normalizeRawItems(payload, sourceTabs[tabIndex], tabIndex))
-  }
+  const { tabs, rawItems } = await collectStashTabs(firstPayload, index =>
+    fetchStashTabWithAccountFallback(rawAccountName, accountName, sessionId, normalizedLeague, index))
 
   const market = await getMarketSummary(normalizedLeague)
   const priceTables = buildPriceTables(market)
@@ -377,20 +392,10 @@ export async function syncPoeStash(league) {
       frameType: item.frameType,
       priceChaos: item.priceChaos,
     })))
-  const tabs = sourceTabs.slice(0, tabCount).map((tab, index) => ({
-    id: String(tab?.i ?? index),
-    index: tab?.i ?? index,
-    label: tabName(tab, index),
-    name: clean(tab?.n || tabName(tab, index)),
-    type: tab?.type || 'NormalStash',
-    colour: tab?.colour ?? null,
-    kind: tab?.type || 'NormalStash',
-    color: tab?.colour ?? null,
-  }))
-
   const lastSyncedAt = new Date().toISOString()
   try {
     await writeStashFileCache({
+      schemaVersion: 2,
       league: normalizedLeague,
       lastSyncedAt,
       tabs,
@@ -401,6 +406,7 @@ export async function syncPoeStash(league) {
   }
 
   return {
+    schemaVersion: 2,
     items: aggregatedItems,
     tabs: tabs.length ? tabs : [...new Set(aggregatedItems.map((item) => item.tab))].map((name, index) => ({ id: name, index, label: name, name, type: 'NormalStash', colour: null, kind: 'NormalStash', color: null })),
     divineRate: market.divineToChaos,

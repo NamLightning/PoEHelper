@@ -1,3 +1,4 @@
+import { cachedFetch } from '../utils/dbCache.js'
 const FLASK_BASES = [
   ...['Small', 'Medium', 'Large', 'Greater', 'Grand', 'Giant', 'Colossal', 'Sacred', 'Hallowed', 'Sanctified', 'Divine', 'Eternal'].flatMap((tier) => [`${tier} Life`, `${tier} Mana`]),
   ...['Small', 'Medium', 'Large', 'Colossal', 'Sacred', 'Hallowed'].map((tier) => `${tier} Hybrid`),
@@ -34,7 +35,7 @@ export function iconNames(item, gem = false, slot = '') {
   return [...new Set(names)]
 }
 
-export async function resolveBuildIcons(names, { signal, fetcher = fetch } = {}) {
+export async function resolveBuildIcons(names, { signal, fetcher = cachedFetch } = {}) {
   const response = await fetcher('/api/build/icons', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ names }), signal })
   if (!response.ok) throw new Error('Icon lookup unavailable')
   const data = await response.json()

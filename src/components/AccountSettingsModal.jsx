@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Eye, EyeOff, X } from 'lucide-react'
 import { recordPoeCooldown, currentPoeDeadline } from '../lib/poeCooldown.js'
 import usePoeCooldown from '../lib/usePoeCooldown.js'
+import { cachedFetch, cacheScope, getCache, putCache, saveSettings } from '../utils/dbCache.js'
 
 async function readJson(response) {
   const contentType = response.headers.get('content-type') || ''
@@ -71,12 +72,13 @@ export default function AccountSettingsModal({
     setCharacters([])
     setStatus({ kind: 'idle', message: '' })
 
-    fetch('/api/account/config', { signal: controller.signal })
+    cachedFetch('/api/account/config', { signal: controller.signal })
       .then(readJson)
       .then((config) => {
         setAccountName(config.accountName || '')
         setCookieConfigured(Boolean(config.cookieConfigured))
         onAccountName(config.accountName || '')
+        getCache('character', `list:${config.accountName}`).then(saved => { if (!controller.signal.aborted && saved) setCharacters(saved) })
         setStatus(config.configured
           ? { kind: 'neutral', message: 'Đã cấu hình. Nhấn “Load Characters” để kiểm tra kết nối.' }
           : { kind: 'neutral', message: 'Chưa cấu hình tài khoản Path of Exile.' })
@@ -97,13 +99,13 @@ export default function AccountSettingsModal({
     if (currentPoeDeadline() > Date.now()) return false
     setLoadingCharacters(true)
     try {
-      const response = await fetch('/api/account/characters')
+      const response = await fetch('/api/account/characters?refresh=true', { cache: 'no-store' })
       const result = await readJson(response)
       setCharacters(result)
+      await putCache('character', `list:${accountName}`, result)
       setStatus({ kind: 'success', message: `Đã kết nối thành công · ${result.length} nhân vật.` })
       return true
     } catch (error) {
-      setCharacters([])
       setStatus({ kind: 'error', message: errorStatus(error) })
       return false
     } finally {
@@ -123,6 +125,8 @@ export default function AccountSettingsModal({
         body: JSON.stringify({ accountName, poeSessId: sessionId }),
       })
       const config = await readJson(response)
+      await putCache('meta', 'http::/api/account/config:', config)
+      saveSettings({ accountName: config.accountName || accountName })
       setAccountName(config.accountName || accountName)
       setCookieConfigured(Boolean(config.cookieConfigured))
       onAccountSaved(config.accountName || accountName)

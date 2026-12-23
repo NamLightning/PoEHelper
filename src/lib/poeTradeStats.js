@@ -1,4 +1,6 @@
+import { cacheStorage, cachedFetch } from '../utils/dbCache.js'
 import { getImbuedStatId } from '../data/imbuedStats.js'
+import { warnStorageFailure } from './safeStorage.js'
 
 const CACHE_KEY = 'poe.trade.variant-stats.v4'
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000
@@ -112,10 +114,10 @@ function isStatEntry(entry) {
 }
 
 function readCachedEntries() {
-  if (typeof localStorage === 'undefined') return null
+  if (typeof globalThis === 'undefined') return null
 
   try {
-    const raw = localStorage.getItem(CACHE_KEY)
+    const raw = cacheStorage('meta').getItem(CACHE_KEY)
     if (!raw) return null
     const cached = JSON.parse(raw)
     const age = Date.now() - cached?.fetchedAt
@@ -136,14 +138,14 @@ function readCachedEntries() {
 }
 
 function writeCachedEntries(entries) {
-  if (typeof localStorage === 'undefined') return
+  if (typeof globalThis === 'undefined') return
 
   try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify({
+    cacheStorage('meta').setItem(CACHE_KEY, JSON.stringify({
       fetchedAt: Date.now(),
       entries,
     }))
-  } catch {}
+  } catch (error) { warnStorageFailure(error) }
 }
 
 function isFoulbornModifierRow(row) {
@@ -156,10 +158,10 @@ function isFoulbornModifierRow(row) {
 }
 
 function readCachedFoulbornRows() {
-  if (typeof localStorage === 'undefined') return null
+  if (typeof globalThis === 'undefined') return null
 
   try {
-    const raw = localStorage.getItem(FOULBORN_CACHE_KEY)
+    const raw = cacheStorage('meta').getItem(FOULBORN_CACHE_KEY)
     if (!raw) return null
     const cached = JSON.parse(raw)
     const age = Date.now() - cached?.fetchedAt
@@ -180,14 +182,14 @@ function readCachedFoulbornRows() {
 }
 
 function writeCachedFoulbornRows(rows) {
-  if (typeof localStorage === 'undefined') return
+  if (typeof globalThis === 'undefined') return
 
   try {
-    localStorage.setItem(FOULBORN_CACHE_KEY, JSON.stringify({
+    cacheStorage('meta').setItem(FOULBORN_CACHE_KEY, JSON.stringify({
       fetchedAt: Date.now(),
       rows,
     }))
-  } catch {}
+  } catch (error) { warnStorageFailure(error) }
 }
 
 async function loadVariantStats() {
@@ -203,7 +205,7 @@ async function loadVariantStats() {
   }
 
   pendingRequest = (async () => {
-    const response = await fetch(STATS_ENDPOINT)
+    const response = await cachedFetch(STATS_ENDPOINT)
     if (!response.ok) {
       throw new Error(`PoE Trade stats request failed (${response.status}).`)
     }
@@ -250,7 +252,7 @@ async function loadFoulbornModifierRows() {
   }
 
   pendingFoulbornRequest = (async () => {
-    const response = await fetch(FOULBORN_ENDPOINT)
+    const response = await cachedFetch(FOULBORN_ENDPOINT)
     if (!response.ok) {
       throw new Error(`PoE Wiki Foulborn modifier request failed (${response.status}).`)
     }

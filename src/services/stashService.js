@@ -1,9 +1,10 @@
-const CACHE_KEY = 'poe.stash.cache.v1'
+import { readStashCache, writeStashCache } from './stashCache.js'
+export { readStashCache, writeStashCache, hydrateStashCache } from './stashCache.js'
 
 const wait = (ms) => new Promise((resolve) => window.setTimeout(resolve, ms))
 
 async function get(path) {
-  const response = await fetch(`/poe-stash${path}`)
+  const response = await fetch(`/poe-stash${path}`, { cache: 'no-store' })
   const result = await response.json().catch(() => ({}))
   if (result?.error) {
     const message = typeof result.error === 'string' ? result.error : result.error.message
@@ -63,9 +64,3 @@ export async function syncTabs(accountName, league, selectedTabIndices, onProgre
   writeStashCache({ ...cached, accountName: normalizedAccountName, league: normalizedLeague, items, syncedAt: Date.now() })
   return items
 }
-
-export function readStashCache() {
-  try { return JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') } catch { return {} }
-}
-
-export function writeStashCache(value) { localStorage.setItem(CACHE_KEY, JSON.stringify(value)) }

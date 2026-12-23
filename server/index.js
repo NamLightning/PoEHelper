@@ -18,6 +18,7 @@ import { resolveWikiIcons } from '../shared/buildIconLookup.js'
 import { resolveTreeIcons, fetchTreeIcon } from './buildTreeIcons.js'
 import { poeFetch, poeHeaders } from './poeRequest.js'
 import { isCharacterRefresh } from './poeCharacterCache.js'
+import { readLatestBuild, saveLatestBuild, chooseStartupCharacter } from './buildLatest.js'
 
 const app = express()
 const port = Number(process.env.PORT) || 3001
@@ -42,6 +43,33 @@ app.get('/api/health', (_request, response) => {
 app.get('/api/build/character', async (request, response) => {
   try { response.set('Cache-Control', 'no-store'); response.json(await getAccountCharacterBuild(request.query.character, { force: isCharacterRefresh(request.query.refresh) })) }
   catch (error) { sendAccountError(response, error) }
+})
+
+app.get('/api/build/latest', async (request, response) => {
+  response.set('Cache-Control', 'no-store, max-age=0')
+  try {
+    const config = await getAccountConfigStatus()
+    if (!config.configured) return response.json({ build: null, reason: 'ACCOUNT_NOT_CONFIGURED' })
+    let build = await readLatestBuild(config.accountName)
+    if (!build) {
+      const character = chooseStartupCharacter(await getAccountCharacters(), String(request.query.league || ''))
+      if (character) {
+        // Bootstrap from a verified live character, not a hardcoded name or list order.
+        await getAccountCharacterBuild(character.name)
+        build = await readLatestBuild(config.accountName) || await saveLatestBuild(config.accountName, { source: 'ggg', character })
+      }
+    }
+    response.json({ build, reason: build ? 'SERVER_LAST_SUCCESSFUL_BUILD' : 'CHOOSE_CHARACTER', checkedAt: new Date().toISOString() })
+  } catch (error) { sendAccountError(response, error) }
+})
+
+app.post('/api/build/latest', async (request, response) => {
+  response.set('Cache-Control', 'no-store, max-age=0')
+  try {
+    const config = await getAccountConfigStatus()
+    if (!config.configured) return response.status(400).json({ error: 'Account is not configured.' })
+    response.json({ build: await saveLatestBuild(config.accountName, request.body) })
+  } catch (error) { response.status(400).json({ error: error.message }) }
 })
 
 app.get('/api/build/pobbin', async (request, response) => {
@@ -158,6 +186,7 @@ app.get('/api/trade/stats', async (_request, response) => {
 
 
 app.get('/api/account/config', async (_request, response) => {
+  response.set('Cache-Control', 'no-store, max-age=0')
   try {
     response.json(await getAccountConfigStatus())
   } catch (error) {
@@ -194,6 +223,7 @@ app.get('/api/account/character-items', async (request, response) => {
 })
 
 async function syncStashHandler(request, response) {
+  response.set('Cache-Control', 'no-store, max-age=0')
   const requestedLeague = request.method === 'POST' ? request.body?.league : request.query.league
   const league = typeof requestedLeague === 'string' ? requestedLeague.trim() : 'Standard'
   try {
@@ -215,6 +245,7 @@ app.get('/api/stash/sync', syncStashHandler)
 app.post('/api/stash/sync', syncStashHandler)
 
 app.get('/api/stash/cache', async (_request, response) => {
+  response.set('Cache-Control', 'no-store, max-age=0')
   try {
     response.json(await readStashFileCache())
   } catch (error) {

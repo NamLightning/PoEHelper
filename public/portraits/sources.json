@@ -1,0 +1,33 @@
+{
+  "artwork": "Path of Exile character artwork by Grinding Gear Games",
+  "source": "https://www.poewiki.net",
+  "images": {
+    "Marauder": "https://www.poewiki.net/images/3/30/Marauder_avatar.png",
+    "Ranger": "https://www.poewiki.net/images/4/4b/Ranger_avatar.png",
+    "Witch": "https://www.poewiki.net/images/6/67/Witch_avatar.png",
+    "Duelist": "https://www.poewiki.net/images/e/e0/Duelist_avatar.png",
+    "Templar": "https://www.poewiki.net/images/b/b3/Templar_avatar.png",
+    "Shadow": "https://www.poewiki.net/images/7/76/Shadow_avatar.png",
+    "Scion": "https://www.poewiki.net/images/9/92/Scion_avatar.png",
+    "Juggernaut": "https://www.poewiki.net/images/c/c4/Juggernaut_avatar.png",
+    "Berserker": "https://www.poewiki.net/images/8/80/Berserker_avatar.png",
+    "Chieftain": "https://www.poewiki.net/images/4/41/Chieftain_avatar.png",
+    "Raider": "https://www.poewiki.net/images/a/a7/Warden_avatar.png",
+    "Warden": "https://www.poewiki.net/images/a/a7/Warden_avatar.png",
+    "Deadeye": "https://www.poewiki.net/images/8/8e/Deadeye_avatar.png",
+    "Pathfinder": "https://www.poewiki.net/images/a/a1/Pathfinder_avatar.png",
+    "Occultist": "https://www.poewiki.net/images/e/e9/Occultist_avatar.png",
+    "Elementalist": "https://www.poewiki.net/images/c/c5/Elementalist_avatar.png",
+    "Necromancer": "https://www.poewiki.net/images/7/7f/Necromancer_avatar.png",
+    "Slayer": "https://www.poewiki.net/images/4/4a/Slayer_avatar.png",
+    "Gladiator": "https://www.poewiki.net/images/8/8b/Gladiator_avatar.png",
+    "Champion": "https://www.poewiki.net/images/8/89/Champion_avatar.png",
+    "Inquisitor": "https://www.poewiki.net/images/2/2d/Inquisitor_avatar.png",
+    "Hierophant": "https://www.poewiki.net/images/6/64/Hierophant_avatar.png",
+    "Guardian": "https://www.poewiki.net/images/7/7a/Guardian_avatar.png",
+    "Assassin": "https://www.poewiki.net/images/d/dc/Assassin_avatar.png",
+    "Trickster": "https://www.poewiki.net/images/6/6d/Trickster_avatar.png",
+    "Saboteur": "https://www.poewiki.net/images/d/d2/Saboteur_avatar.png",
+    "Ascendant": "https://www.poewiki.net/images/1/14/Ascendant_avatar.png"
+  }
+}

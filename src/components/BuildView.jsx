@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { initialBuildTarget } from '../lib/buildStartup'
 import { createPortal } from 'react-dom'
 import { Copy, Download, Gem, RefreshCw, Shield, Network, X, Check, Sword, Shirt, Hand, Footprints, FlaskConical, Circle, HardHat, Link } from 'lucide-react'
 import { buildLabel, completePobStats, mergeAllocatedPassives, withPobbinRecovery, displayedStats, cacheBuild, recentBuilds, fromGgg, gggClusterJewels, gggJewelData, itemText, MAX_CODE_LENGTH, parsePob } from '../lib/buildCodec'
@@ -13,6 +14,7 @@ import { calculateGemGroups, gemKey, gemModSources, gemQualityExplanation, gemTa
 import { equipmentSockets, adjacentTooltip } from '../lib/buildSocketLayout.js'
 import { SKILL_RADII, GEM_BASE_STATS } from '../lib/buildGemMetadata.js'
 import { specialEquipmentEntries, equippedJewels } from '../lib/buildEquipment.js'
+import { cacheScope, cachedFetch, getCache, putCache } from '../utils/dbCache.js'
 
 const PassiveTree = lazy(() => import('./BuildPassiveTree'))
 const number = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
@@ -115,7 +117,7 @@ export function MainSkills({ build }) {
 async function buildRequest(url, signal, body) {
   let response
   try {
-    response = await fetch(url, { signal, cache: 'no-store', ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) })
+    response = await fetch(`${url}${url.includes('?') ? '&' : '?'}_t=${Date.now()}`, { signal, cache: 'no-store', ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) })
   } catch (error) {
     if (signal?.aborted) throw error
     throw new Error('Không kết nối được API Build. Kiểm tra kết nối mạng và backend local; link pobb.in được tải qua proxy để tránh CORS.')
@@ -315,24 +317,27 @@ export function Equipment({ build, weaponSet, onWeaponSet }) {
   </>
 }
 
-export default function BuildView({ selectedCharacter, onOpenAccount }) {
+export default function BuildView({ selectedCharacter, onOpenAccount, accountName = '', accountReady = true, initialBuild, onBuildSaved, league = '' }) {
   const retrySeconds = usePoeCooldown()
   const [activeBuild, setActiveBuild] = useState(null)
   const [input, setInput] = useState('')
-  const [busy, setBusy] = useState(false)
+  const [busy, setBusy] = useState(true)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [copied, setCopied] = useState(false)
   const [inspection, setInspection] = useState(null)
   const closeInspection = useCallback(() => setInspection(null), [])
   const [weaponSet, setWeaponSet] = useState(1)
-  // Keep labels only in React; compressed history stays in localStorage.
+  // Keep labels only in React; history and parsed builds are persisted in IndexedDB.
   const [history, setHistory] = useState(() => recentBuilds().map(({ label }) => label))
   const request = useRef(null)
   const iconRequest = useRef(null)
   const buildRevision = useRef(0)
   const copyTimer = useRef(null)
   const mounted = useRef(true)
+  const initialized = useRef(false)
+  const startupTarget = useRef(null)
+  const headerIdentity = useRef('')
 
   useEffect(() => {
     mounted.current = true
@@ -340,7 +345,7 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
   }, [])
 
   useEffect(() => {
-    if (!activeBuild || activeBuild.source !== 'pob') return undefined
+    if (!activeBuild || activeBuild.fromCache || activeBuild.source !== 'pob') return undefined
     const names = missingIconNames(activeBuild)
     if (!names.length) return undefined
     const controller = new AbortController()
@@ -357,6 +362,10 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeBuild?.code, activeBuild?.source, activeBuild?.revision])
 
+  useEffect(() => {
+    if (activeBuild?.cacheKey) void putCache('build', activeBuild.cacheKey, activeBuild, activeBuild.syncedAt)
+  }, [activeBuild])
+
   function startRequest() {
     request.current?.abort()
     iconRequest.current?.abort()
@@ -366,46 +375,107 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
     return controller
   }
 
-  function commit(build) {
-    setWeaponSet(1)
-    setInspection(null)
-    setActiveBuild({ ...build, revision: ++buildRevision.current })
+  function restore(build) {
+    setWeaponSet(1); setInspection(null)
+    setActiveBuild({ ...build, fromCache: true, revision: ++buildRevision.current })
     setInput(build.pobbinUrl || build.code)
-    if (!cacheBuild(build.code, undefined, buildLabel(build), build.pobbinUrl)) setNotice('Đã tải build; không thể lưu lịch sử vì localStorage đầy hoặc bị tắt.')
+    if (build.cacheKey) void putCache('build', `active:${cacheScope(accountName, league)}`, build.cacheKey, build.syncedAt)
+    void putCache('meta', `legacy-build-owner:${accountName}`, league)
+    onBuildSaved?.({ source: build.source, character: build.character, updatedAt: build.syncedAt,
+      ...(build.source === 'pob' ? { code: build.code, sourceUrl: build.pobbinUrl || '' } : {}) })
+  }
+
+  async function commit(build, key) {
+    const syncedAt = Date.now()
+    const saved = { ...build, cacheKey: key, syncedAt, revision: ++buildRevision.current }
+    setWeaponSet(1); setInspection(null); setActiveBuild(saved)
+    setInput(build.pobbinUrl || build.code)
+    cacheBuild(build.code, undefined, buildLabel(build), build.pobbinUrl, { source: build.source, character: { ...build.character, accountName: build.character.accountName || accountName } })
     setHistory(recentBuilds().map(({ label }) => label))
+    await putCache('build', key, saved, syncedAt)
+    await putCache('build', `active:${cacheScope(accountName, league)}`, key, syncedAt)
+    await putCache('meta', `legacy-build-owner:${accountName}`, league)
+    const latest = { source: build.source, character: build.character, updatedAt: syncedAt,
+      ...(build.source === 'pob' ? { code: build.code, sourceUrl: build.pobbinUrl || '' } : {}) }
+    await putCache('build', `latest:${cacheScope(accountName, league)}`, latest, syncedAt)
+    if (!mounted.current) return
+    onBuildSaved?.(latest)
+    // Server backup is written only after a successful manual/first load.
+    buildRequest('/api/build/latest', request.current?.signal, {
+      accountName, source: build.source, character: build.character,
+      ...(build.source === 'pob' ? { code: build.code, sourceUrl: build.pobbinUrl || '' } : {}),
+    }).catch(failure => { if (mounted.current && failure.name !== 'AbortError') setNotice(`Build saved locally; server backup: ${failure.message}`) })
   }
 
   async function loadCharacter(character, { force = false } = {}) {
     if (force && currentPoeDeadline() > Date.now()) return
     const controller = startRequest()
-    // Switching characters releases the previous character data immediately.
-    if (!force) { setActiveBuild(null); setInput('') }
+    const key = `character:${cacheScope(accountName, character.league, character.name)}`
+    if (!force) setInput('')
     try {
+      if (!force) {
+        const saved = await getCache('build', key)
+        if (controller.signal.aborted) return
+        if (saved) { restore(saved); return }
+      }
       const payload = await buildRequest(`/api/build/character?character=${encodeURIComponent(character.name)}${force ? '&refresh=true' : ''}`, controller.signal)
       let metadata = {}
       try {
         metadata = await buildRequest('/api/build/tree-nodes', controller.signal, { ids: [...(payload.passives.hashes || []), ...(payload.passives.hashes_ex || [])], masteries: payload.passives.mastery_effects || {}, clusterJewels: gggClusterJewels(payload), jewelData: gggJewelData(payload) })
       } catch (failure) {
-        if (controller.signal.aborted) throw failure
+        if (controller.signal.aborted || (force && activeBuild)) throw failure
         setNotice(`Không tải được metadata passive: ${failure.message}`)
       }
-      if (!controller.signal.aborted) commit(fromGgg(character, payload, metadata))
+      if (!controller.signal.aborted) await commit(fromGgg(character, payload, metadata), key)
     } catch (failure) { if (!controller.signal.aborted && failure.status !== 429) setError(failure.message) }
     finally { if (!controller.signal.aborted) setBusy(false) }
   }
 
   useEffect(() => {
+    if (!accountReady) return undefined
     request.current?.abort()
-    if (selectedCharacter?.name) loadCharacter(selectedCharacter)
-    else { setActiveBuild(null); setInput(''); setBusy(false) }
+    const identity = JSON.stringify([accountName, selectedCharacter?.name, selectedCharacter?.accountName, selectedCharacter?.league, league])
+    let target
+    const characterChanged = initialized.current && identity !== headerIdentity.current
+    if (!initialized.current) {
+      target = initialBuildTarget(window.location.search, recentBuilds(), selectedCharacter, accountName, initialBuild)
+      initialized.current = true
+    } else if (identity !== headerIdentity.current) {
+      target = selectedCharacter?.name ? { kind: 'ggg', character: selectedCharacter } : null
+    } else target = startupTarget.current // React StrictMode retries the same source after aborting its first mount.
+    headerIdentity.current = identity
+    startupTarget.current = target
+    const controller = new AbortController()
+    request.current = controller
+    ;(async () => {
+      const explicit = /[?&](?:id|build)=/.test(window.location.search)
+      const legacyLeague = await getCache('meta', `legacy-build-owner:${accountName}`)
+      const activeKey = await getCache('build', `active:${cacheScope(accountName, league)}`) ||
+        ((!legacyLeague || legacyLeague === league) && await getCache('build', `active:${accountName}`))
+      const saved = activeKey && await getCache('build', activeKey)
+      if (controller.signal.aborted) return
+      const sameCharacter = !selectedCharacter?.name || saved?.source === 'pob' || saved?.character?.name === selectedCharacter.name
+      if (saved && (!saved.character?.league || saved.character.league === league) && sameCharacter && !explicit && !characterChanged) {
+        restore(saved); setBusy(false); return
+      }
+      if (target?.kind === 'ggg') loadCharacter(target.character)
+      else if (target?.kind === 'pob') { setInput(target.value); loadCode(target.value, { force: false }) }
+      else { setActiveBuild(null); setInput(''); setBusy(false) }
+    })().catch(failure => { if (!controller.signal.aborted) { setError(failure.message); setBusy(false) } })
     return () => request.current?.abort()
     // Header identity drives reloads. Object reference changes do not refetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedCharacter?.name, selectedCharacter?.accountName, selectedCharacter?.league])
+  }, [accountReady, accountName, selectedCharacter?.name, selectedCharacter?.accountName, selectedCharacter?.league, league])
 
-  async function loadCode(value) {
+  async function loadCode(value, { force = true } = {}) {
     const controller = startRequest()
+    const key = `pob:${accountName}:${normalizePobbinUrl(value.trim()) || value.trim()}`
     try {
+      if (!force) {
+        const saved = await getCache('build', key)
+        if (controller.signal.aborted) return
+        if (saved) { restore(saved); return }
+      }
       let code = value.trim()
       const url = normalizePobbinUrl(code)
       let linkedRecovery, recoveryWarning = ''
@@ -423,7 +493,7 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
           const metadata = await buildRequest('/api/build/tree-nodes', controller.signal, { ids: build.tree.nodes, version: build.tree.version, masteries: build.tree.masteries, clusterJewels: build.tree.clusterJewels || [] })
           build = mergeAllocatedPassives(build, metadata)
         } catch (failure) {
-          if (controller.signal.aborted) throw failure
+          if (controller.signal.aborted || activeBuild?.code === code) throw failure
           build.warning = `Không tải được tên passive: ${failure.message}`
         }
       }
@@ -433,7 +503,7 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
       // Apply rendered recovery LAST. Render reads it independently of all XML/tree calculations.
       if (url) build = { ...withPobbinRecovery(build, linkedRecovery), pobbinUrl: url }
       if (recoveryWarning) build.warning = [build.warning, recoveryWarning].filter(Boolean).join(' ')
-      if (!controller.signal.aborted) commit(build)
+      if (!controller.signal.aborted) await commit(build, key)
     } catch (failure) { if (!controller.signal.aborted) setError(failure.message) }
     finally { if (!controller.signal.aborted) setBusy(false) }
   }
@@ -447,7 +517,23 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
     } catch { setError('Không truy cập được clipboard. Chọn và copy mã trong ô nhập.') }
   }
 
+  function refreshBuild() {
+    if (activeBuild?.source === 'ggg') return loadCharacter(activeBuild.character, { force: true })
+    if (activeBuild) return loadCode(activeBuild.pobbinUrl || activeBuild.code)
+    if (startupTarget.current?.kind === 'ggg') return loadCharacter(startupTarget.current.character, { force: true })
+    const value = input || startupTarget.current?.value
+    if (value) return loadCode(value)
+  }
+
+  function loadRecent(index) {
+    const entry = recentBuilds()[index]
+    if (!entry) return
+    if (entry.source === 'ggg' && entry.character?.accountName === accountName) return loadCharacter(entry.character)
+    return loadCode(entry.sourceUrl || entry.code, { force: false })
+  }
+
   const character = activeBuild?.character
+  const heading = busy ? 'Đang tải build…' : character?.name || selectedCharacter?.name || 'Build'
   const isLive = activeBuild?.source === 'ggg'
   const stats = displayedStats(activeBuild, weaponSet)
   const breakdown = isLive ? activeBuild?.weaponBreakdowns?.[weaponSet] || activeBuild?.breakdown : activeBuild?.breakdown
@@ -456,14 +542,16 @@ export default function BuildView({ selectedCharacter, onOpenAccount }) {
 
   return <section className="economy-theme economy-surface build-view">
     <header className="build-toolbar">
-      <div className="build-identity"><div className="build-emblem"><Gem size={25} /></div><div><p className="build-eyebrow">CHARACTER WORKSPACE</p><h1>{character?.name || selectedCharacter?.name || 'Build'}</h1><p className="build-muted">{character ? `Level ${character.level || '—'} · ${character.class || '—'}${character.league ? ` · ${character.league}` : ''}` : 'PoB & GGG Character Viewer'}</p></div>
+      <div className="build-identity"><div className="build-emblem"><Gem size={25} /></div><div><p className="build-eyebrow">CHARACTER WORKSPACE</p><h1>{heading}</h1><p className="build-muted">{character ? `Level ${character.level || '—'} · ${character.class || '—'}${character.league ? ` · ${character.league}` : ''}` : 'PoB & GGG Character Viewer'}</p></div>
+        {activeBuild?.syncedAt && <small className="build-muted">Synced {new Date(activeBuild.syncedAt).toLocaleString()}</small>}
         <span className="build-badge" role="status">{activeBuild ? <><strong>{isLive ? 'Live from GGG API' : 'PoB / pobb.in Snapshot'}</strong>{isLive && <small>{character.name} · {character.league || '—'}</small>}</> : 'Chưa tải build'}</span>
       </div>
       <form className="build-import" onSubmit={(event) => { event.preventDefault(); loadCode(input) }}><label htmlFor="build-code">Link pobb.in / PoB Import Code</label><div className="build-import-controls"><input id="build-code" type="text" autoComplete="off" spellCheck={false} value={input} maxLength={MAX_CODE_LENGTH} onChange={(event) => setInput(event.target.value)} placeholder="https://pobb.in/… hoặc dán mã PoB" /><button className="build-button primary" disabled={busy || !input.trim()}><Download size={14} />{busy ? 'Loading…' : 'Load Build'}</button></div></form>
       <div className="build-toolbar-actions">
+        <button type="button" className="build-button" disabled={busy || !accountReady || (!activeBuild && !startupTarget.current) || (retrySeconds > 0 && (activeBuild?.source === 'ggg' || startupTarget.current?.kind === 'ggg'))} onClick={refreshBuild}><RefreshCw size={14} />Tải lại build</button>
         <button type="button" className="build-button" disabled={!activeBuild} onClick={copyCode}>{copied ? <Check size={14} /> : <Copy size={14} />}{copied ? 'Copied!' : 'Copy PoB Code'}</button>
         <button type="button" className="build-button" disabled={busy || retrySeconds > 0 || !selectedCharacter} onClick={() => loadCharacter(selectedCharacter, { force: true })}><RefreshCw size={14} className={busy ? 'animate-spin' : ''} />{retrySeconds > 0 ? `\u0110\u1ee3i (${retrySeconds}s)...` : activeBuild && !isLive ? 'Quay lại nhân vật của tôi' : 'Reload My Character'}</button>
-        <label className="build-muted build-history">Recent<select aria-label="Recent compressed builds" value="" disabled={busy || history.length === 0} onChange={(event) => { if (event.target.value !== '') loadCode((recentBuilds()[Number(event.target.value)]?.sourceUrl || recentBuilds()[Number(event.target.value)]?.code) || '') }}>
+        <label className="build-muted build-history">Recent<select aria-label="Recent compressed builds" value="" disabled={busy || history.length === 0} onChange={(event) => { if (event.target.value !== '') loadRecent(Number(event.target.value)) }}>
           <option value="">{history.length}/5 builds</option>{history.map((label, i) => <option key={i} value={i}>{label}{i === 0 ? ' · latest' : ''}</option>)}
         </select></label>
       </div>
